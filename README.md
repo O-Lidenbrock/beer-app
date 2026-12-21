@@ -3,8 +3,8 @@
 A full-screen Android (Kotlin + Jetpack Compose) app that renders a cold glass of root beer with animated carbonation, a creamy foam head, condensation, and gravity-driven sloshing and pouring.
 
 ## Controls
-- **Tilt phone (>42°):** Pour the root beer; pouring speeds up as it reaches the rim.
-- **Tap while there's root beer:** Drop in a vanilla scoop and fizz up bubbles.
+- **Tilt phone until liquid reaches the top edge:** Pour the root beer; more tilt pours faster.
+- **Tap while there's root beer:** Drop in another oversized vanilla scoop and fizz up bubbles.
 - **Double-tap (or single-tap when empty):** Refill the glass.
 
 ## Automated Builds
