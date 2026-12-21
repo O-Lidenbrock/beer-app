@@ -103,6 +103,11 @@ fun BeerGlassScreen() {
     var waveAmplitude by remember { mutableFloatStateOf(6f) }
     var isPouring by remember { mutableStateOf(false) }
     var pourDirection by remember { mutableFloatStateOf(1f) }
+    var hasScoop by remember { mutableStateOf(false) }
+    var isScoopFalling by remember { mutableStateOf(false) }
+    var scoopYFraction by remember { mutableFloatStateOf(-0.16f) }
+    var scoopVelocity by remember { mutableFloatStateOf(0f) }
+    var impactBubbleLife by remember { mutableFloatStateOf(0f) }
 
     // Rising carbonation bubbles
     val bubbles = remember {
@@ -168,7 +173,8 @@ fun BeerGlassScreen() {
                 val dt = ((frameTimeNanos - lastTimeNanos) / 1_000_000_000f).coerceIn(0.001f, 0.05f)
                 lastTimeNanos = frameTimeNanos
 
-                val isLyingFlat = abs(gravityZ) > 8.6f
+                val isLyingFlat =
+                    abs(gravityZ) > 9.4f && abs(gravityX) < 2.5f && abs(gravityY) < 2.5f
                 val targetAngle = if (isLyingFlat) {
                     0f
                 } else {
@@ -188,12 +194,20 @@ fun BeerGlassScreen() {
                 val targetWaveAmp = (12f + abs(angularVelocity) * 0.48f).coerceAtMost(58f)
                 waveAmplitude += (targetWaveAmp - waveAmplitude) * (dt * 6f)
 
-                // Drinking logic: drain when tilted past 42 degrees (and not lying flat)
+                // Pour rate rises as slosh and gravity bring liquid up to the rim.
                 val totalTilt = abs(Math.toDegrees(
                     atan2(hypot(gravityX, gravityZ).toDouble(), gravityY.toDouble())
                 ).toFloat())
                 val tiltMagnitude = if (isLyingFlat) 0f else totalTilt
-                isPouring = !isLyingFlat && tiltMagnitude > 42f && fillLevel > 0f
+                val rimTilt = tiltMagnitude.coerceIn(0f, 90f)
+                val tiltRadians = Math.toRadians(rimTilt.toDouble()).toFloat()
+                val surfaceDepth = 1f - fillLevel
+                val waveReach = (waveAmplitude / 900f).coerceIn(0f, 0.07f)
+                val rimContact = (
+                    (sin(tiltRadians) * 0.82f + waveReach - surfaceDepth) / 0.22f
+                ).coerceIn(0f, 1f)
+                isPouring = !isLyingFlat && tiltMagnitude > 42f &&
+                    rimContact > 0f && fillLevel > 0f
                 if (isPouring) {
                     pourDirection = when {
                         abs(gravityX) > abs(gravityZ) -> if (gravityX >= 0f) 1f else -1f
@@ -201,13 +215,35 @@ fun BeerGlassScreen() {
                     }
                 }
                 wavePhase += dt * if (isPouring) 7f else 0f
+                impactBubbleLife = (impactBubbleLife - dt * 1.5f).coerceAtLeast(0f)
                 if (isRefilling) {
                     fillLevel = (fillLevel + 0.45f * dt).coerceAtMost(0.90f)
                     waveAmplitude = 22f
                     if (fillLevel >= 0.90f) isRefilling = false
                 } else if (!isLyingFlat && tiltMagnitude > 42f && fillLevel > 0f) {
-                    val drinkIntensity = ((tiltMagnitude - 42f) / 75f).coerceIn(0.15f, 1.2f)
-                    fillLevel = (fillLevel - 0.24f * drinkIntensity * dt).coerceAtLeast(0f)
+                    val tiltDrive =
+                        0.35f + ((tiltMagnitude - 42f) / 35f).coerceIn(0f, 1f) * 0.65f
+                    val pourRate = (0.12f + rimContact * 0.65f) * tiltDrive
+                    fillLevel = (fillLevel - pourRate * dt).coerceAtLeast(0f)
+                }
+
+                if (isScoopFalling) {
+                    val scoopSurfaceY = (1f - fillLevel - 0.04f).coerceAtLeast(-0.1f)
+                    scoopVelocity += 2.8f * dt
+                    scoopYFraction += scoopVelocity * dt
+                    if (scoopYFraction >= scoopSurfaceY) {
+                        scoopYFraction = scoopSurfaceY
+                        scoopVelocity *= -0.22f
+                        impactBubbleLife = 1f
+                        if (abs(scoopVelocity) < 0.08f) {
+                            scoopVelocity = 0f
+                            isScoopFalling = false
+                        }
+                    }
+                } else if (hasScoop) {
+                    val scoopSurfaceY = (1f - fillLevel - 0.04f).coerceAtLeast(-0.1f)
+                    val follow = (dt * 3.5f).coerceIn(0f, 1f)
+                    scoopYFraction += (scoopSurfaceY - scoopYFraction) * follow
                 }
 
                 // Update rising carbonation bubbles
@@ -230,7 +266,15 @@ fun BeerGlassScreen() {
                 detectTapGestures(
                     onDoubleTap = { isRefilling = true },
                     onTap = {
-                        if (fillLevel <= 0.05f) isRefilling = true
+                    if (fillLevel <= 0f) {
+                        isRefilling = true
+                    } else if (!hasScoop) {
+                        hasScoop = true
+                        isRefilling = false
+                        isScoopFalling = true
+                        scoopYFraction = -0.16f
+                        scoopVelocity = 0f
+                    }
                     }
                 )
             }
@@ -272,7 +316,7 @@ fun BeerGlassScreen() {
                         waveAmplitude = visibleWaveAmplitude
                     )
 
-                    // 1. Backlit golden lager body
+                    // 1. Rich root beer body
                     clipPath(liquidPath) {
                         drawRect(
                             brush = Brush.verticalGradient(
@@ -351,6 +395,13 @@ fun BeerGlassScreen() {
 
             // 5. Cold condensation droplets
             drawCondensation(w, h, droplets)
+
+            if (hasScoop) {
+                drawVanillaScoop(w, h, scoopYFraction)
+            }
+            if (impactBubbleLife > 0f) {
+                drawIceCreamBubbles(w, h, scoopYFraction, impactBubbleLife)
+            }
         }
 
         if (fillLevel <= 0.02f) {
@@ -490,6 +541,101 @@ private fun DrawScope.drawPourStream(
         topLeft = Offset(dripX - 7f, dripY - 13f),
         size = Size(14f, 26f)
     )
+}
+
+private fun DrawScope.drawVanillaScoop(width: Float, height: Float, yFraction: Float) {
+    val center = Offset(width * 0.5f, yFraction * height)
+    val radius = width * 0.095f
+
+    drawOval(
+        color = Color(0x660F0804),
+        topLeft = Offset(center.x - radius * 0.78f, center.y + radius * 0.48f),
+        size = Size(radius * 1.56f, radius * 0.52f)
+    )
+    drawCircle(
+        brush = Brush.radialGradient(
+            colors = listOf(
+                Color(0xFFFFF8E8),
+                Color(0xFFF2E5C8),
+                Color(0xFFD8C39C)
+            ),
+            center = Offset(center.x - radius * 0.32f, center.y - radius * 0.4f),
+            radius = radius * 1.5f
+        ),
+        radius = radius,
+        center = center
+    )
+
+    drawCircle(
+        color = Color(0xFFFFF8E8),
+        radius = radius * 0.38f,
+        center = Offset(center.x - radius * 0.5f, center.y - radius * 0.28f)
+    )
+    drawCircle(
+        color = Color(0xFFF8EED9),
+        radius = radius * 0.34f,
+        center = Offset(center.x + radius * 0.45f, center.y - radius * 0.3f)
+    )
+    drawOval(
+        color = Color(0xAAFFFFFF),
+        topLeft = Offset(center.x - radius * 0.56f, center.y - radius * 0.58f),
+        size = Size(radius * 0.56f, radius * 0.22f)
+    )
+
+    val swirl = Path().apply {
+        moveTo(center.x - radius * 0.38f, center.y + radius * 0.2f)
+        cubicTo(
+            center.x - radius * 0.12f,
+            center.y - radius * 0.28f,
+            center.x + radius * 0.18f,
+            center.y - radius * 0.25f,
+            center.x + radius * 0.36f,
+            center.y + radius * 0.08f
+        )
+    }
+    drawPath(
+        path = swirl,
+        color = Color(0x66C7AD7E),
+        style = androidx.compose.ui.graphics.drawscope.Stroke(
+            width = radius * 0.055f,
+            cap = androidx.compose.ui.graphics.StrokeCap.Round
+        )
+    )
+}
+
+private fun DrawScope.drawIceCreamBubbles(
+    width: Float,
+    height: Float,
+    scoopYFraction: Float,
+    life: Float
+) {
+    val elapsed = 1f - life
+    val origin = Offset(width * 0.5f, scoopYFraction * height + width * 0.055f)
+    repeat(18) { index ->
+        val angle = (index / 18f) * (2f * PI.toFloat())
+        val spread = elapsed * width * (0.035f + (index % 4) * 0.012f)
+        val center = Offset(
+            origin.x + cos(angle) * spread,
+            origin.y + sin(angle) * spread * 0.42f - height * elapsed * 0.055f
+        )
+        val radius = (4f + (index % 3) * 2f + elapsed * 5f) * life
+        drawCircle(
+            color = Color(0x55FFF2D4).copy(alpha = life),
+            radius = radius,
+            center = center
+        )
+        drawCircle(
+            color = Color(0xDDFFF0C8).copy(alpha = life),
+            radius = radius,
+            center = center,
+            style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.5f)
+        )
+        drawCircle(
+            color = Color.White.copy(alpha = life * 0.8f),
+            radius = radius * 0.22f,
+            center = Offset(center.x - radius * 0.26f, center.y - radius * 0.28f)
+        )
+    }
 }
 
 private fun DrawScope.drawGlassLighting(w: Float, h: Float) {
