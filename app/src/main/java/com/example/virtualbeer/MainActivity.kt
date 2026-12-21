@@ -101,6 +101,8 @@ fun BeerGlassScreen() {
     var angularVelocity by remember { mutableFloatStateOf(0f) }
     var wavePhase by remember { mutableFloatStateOf(0f) }
     var waveAmplitude by remember { mutableFloatStateOf(6f) }
+    var isPouring by remember { mutableStateOf(false) }
+    var pourDirection by remember { mutableFloatStateOf(1f) }
 
     // Rising carbonation bubbles
     val bubbles = remember {
@@ -183,7 +185,7 @@ fun BeerGlassScreen() {
 
                 // Ripple wave reacts to slosh speed
                 wavePhase += dt * (4.5f + abs(angularVelocity) * 0.05f)
-                val targetWaveAmp = (5f + abs(angularVelocity) * 0.22f).coerceAtMost(38f)
+                val targetWaveAmp = (12f + abs(angularVelocity) * 0.48f).coerceAtMost(58f)
                 waveAmplitude += (targetWaveAmp - waveAmplitude) * (dt * 6f)
 
                 // Drinking logic: drain when tilted past 42 degrees (and not lying flat)
@@ -191,6 +193,14 @@ fun BeerGlassScreen() {
                     atan2(hypot(gravityX, gravityZ).toDouble(), gravityY.toDouble())
                 ).toFloat())
                 val tiltMagnitude = if (isLyingFlat) 0f else totalTilt
+                isPouring = !isLyingFlat && tiltMagnitude > 42f && fillLevel > 0f
+                if (isPouring) {
+                    pourDirection = when {
+                        abs(gravityX) > abs(gravityZ) -> if (gravityX >= 0f) 1f else -1f
+                        else -> if (gravityZ >= 0f) 1f else -1f
+                    }
+                }
+                wavePhase += dt * if (isPouring) 7f else 0f
                 if (isRefilling) {
                     fillLevel = (fillLevel + 0.45f * dt).coerceAtMost(0.90f)
                     waveAmplitude = 22f
@@ -241,8 +251,10 @@ fun BeerGlassScreen() {
                 )
             )
 
-            if (fillLevel > 0.002f) {
-                val surfaceY = h * (1.05f - fillLevel * 0.95f)
+            if (fillLevel > 0f) {
+                val surfaceY = h * (1f - fillLevel)
+                val visibleWaveAmplitude =
+                    waveAmplitude * (fillLevel / 0.15f).coerceIn(0f, 1f)
                 val pivot = Offset(w / 2f, surfaceY)
 
                 withTransform({
@@ -257,7 +269,7 @@ fun BeerGlassScreen() {
                         surfaceY = surfaceY,
                         bottom = bottom,
                         wavePhase = wavePhase,
-                        waveAmplitude = waveAmplitude
+                        waveAmplitude = visibleWaveAmplitude
                     )
 
                     // 1. Backlit golden lager body
@@ -265,10 +277,10 @@ fun BeerGlassScreen() {
                         drawRect(
                             brush = Brush.verticalGradient(
                                 colors = listOf(
-                                    Color(0xFFF6C22E),
-                                    Color(0xFFE59412),
-                                    Color(0xFFB55D06),
-                                    Color(0xFF6B2D02)
+                                    Color(0xFF9A4A16),
+                                    Color(0xFF6D2D0B),
+                                    Color(0xFF421806),
+                                    Color(0xFF210B04)
                                 ),
                                 startY = surfaceY,
                                 endY = surfaceY + h
@@ -281,8 +293,8 @@ fun BeerGlassScreen() {
                         drawRect(
                             brush = Brush.radialGradient(
                                 colors = listOf(
-                                    Color(0x88FFE680),
-                                    Color(0x22F5A623),
+                                    Color(0x66D88838),
+                                    Color(0x22844A22),
                                     Color.Transparent
                                 ),
                                 center = Offset(w * 0.5f, surfaceY + h * 0.4f),
@@ -310,17 +322,28 @@ fun BeerGlassScreen() {
                     }
 
                     // 3. Creamy layered foam head
-                    val foamThickness = (h * 0.11f * (0.4f + fillLevel * 0.6f))
-                        .coerceAtLeast(36f)
-                    drawFoamHead(
-                        left = left,
-                        right = right,
-                        surfaceY = surfaceY,
-                        foamThickness = foamThickness,
-                        wavePhase = wavePhase,
-                        waveAmplitude = waveAmplitude
-                    )
+                    if (fillLevel > 0.025f) {
+                        val foamThickness = (h * 0.09f * fillLevel).coerceAtLeast(4f)
+                        drawFoamHead(
+                            left = left,
+                            right = right,
+                            surfaceY = surfaceY,
+                            foamThickness = foamThickness,
+                            wavePhase = wavePhase,
+                            waveAmplitude = visibleWaveAmplitude
+                        )
+                    }
                 }
+            }
+
+            if (isPouring) {
+                drawPourStream(
+                    width = w,
+                    height = h,
+                    surfaceY = h * (1f - fillLevel),
+                    direction = pourDirection,
+                    pourPhase = wavePhase
+                )
             }
 
             // 4. Cylindrical glass specular lighting
@@ -352,21 +375,34 @@ private fun buildWavyLiquidPath(
     waveAmplitude: Float
 ): Path {
     return Path().apply {
-        val step = 36f
+        val step = 24f
         moveTo(left, bottom)
-        lineTo(left, surfaceY)
-        var x = left
-        while (x <= right) {
-            val waveY = surfaceY +
-                sin(x * 0.012f + wavePhase) * waveAmplitude +
-                cos(x * 0.025f - wavePhase * 1.3f) * (waveAmplitude * 0.35f)
-            lineTo(x, waveY)
+        lineTo(left, liquidSurfaceY(left, surfaceY, wavePhase, waveAmplitude))
+        var previousX = left
+        var previousY = liquidSurfaceY(left, surfaceY, wavePhase, waveAmplitude)
+        var x = left + step
+        while (x < right) {
+            val y = liquidSurfaceY(x, surfaceY, wavePhase, waveAmplitude)
+            val midX = (previousX + x) / 2f
+            val midY = (previousY + y) / 2f
+            quadraticTo(previousX, previousY, midX, midY)
+            previousX = x
+            previousY = y
             x += step
         }
+        val rightY = liquidSurfaceY(right, surfaceY, wavePhase, waveAmplitude)
+        quadraticTo(previousX, previousY, (previousX + right) / 2f, (previousY + rightY) / 2f)
+        lineTo(right, rightY)
         lineTo(right, bottom)
         close()
     }
 }
+
+private fun liquidSurfaceY(x: Float, surfaceY: Float, phase: Float, amplitude: Float): Float =
+    surfaceY +
+        sin(x * 0.0045f + phase) * amplitude * 0.58f +
+        sin(x * 0.013f - phase * 1.25f) * amplitude * 0.30f +
+        cos(x * 0.027f + phase * 0.7f) * amplitude * 0.12f
 
 private fun DrawScope.drawFoamHead(
     left: Float,
@@ -377,7 +413,7 @@ private fun DrawScope.drawFoamHead(
     waveAmplitude: Float
 ) {
     val foamPath = Path().apply {
-        val step = 36f
+        val step = 24f
         moveTo(left, surfaceY - foamThickness)
         var x = left
         while (x <= right) {
@@ -387,9 +423,7 @@ private fun DrawScope.drawFoamHead(
             x += step
         }
         while (x >= left) {
-            val bottomWave = surfaceY +
-                sin(x * 0.012f + wavePhase) * waveAmplitude +
-                cos(x * 0.025f - wavePhase * 1.3f) * (waveAmplitude * 0.35f)
+            val bottomWave = liquidSurfaceY(x, surfaceY, wavePhase, waveAmplitude)
             lineTo(x, bottomWave + 14f)
             x -= step
         }
@@ -408,6 +442,53 @@ private fun DrawScope.drawFoamHead(
             startY = surfaceY - foamThickness,
             endY = surfaceY + 20f
         )
+    )
+}
+
+private fun DrawScope.drawPourStream(
+    width: Float,
+    height: Float,
+    surfaceY: Float,
+    direction: Float,
+    pourPhase: Float
+) {
+    val startX = if (direction > 0f) width * 0.82f else width * 0.18f
+    val endX = startX + direction * width * 0.24f
+    val startY = surfaceY + sin(pourPhase * 1.2f) * 10f
+    val streamPath = Path().apply {
+        moveTo(startX, startY)
+        cubicTo(
+            startX + direction * width * 0.08f,
+            startY + height * 0.05f,
+            startX + direction * width * 0.13f + sin(pourPhase) * 10f,
+            startY + height * 0.12f,
+            endX,
+            startY + height * 0.16f
+        )
+    }
+    drawPath(
+        path = streamPath,
+        color = Color(0xFF8A3D12),
+        style = androidx.compose.ui.graphics.drawscope.Stroke(
+            width = (width * 0.018f).coerceIn(9f, 22f),
+            cap = androidx.compose.ui.graphics.StrokeCap.Round
+        )
+    )
+    drawPath(
+        path = streamPath,
+        color = Color(0xFFCE7A32),
+        style = androidx.compose.ui.graphics.drawscope.Stroke(
+            width = (width * 0.007f).coerceIn(3f, 8f),
+            cap = androidx.compose.ui.graphics.StrokeCap.Round
+        )
+    )
+
+    val dripX = endX + sin(pourPhase * 1.8f) * 14f
+    val dripY = startY + height * (0.18f + ((pourPhase * 0.14f) % 0.06f))
+    drawOval(
+        color = Color(0xFFC8752F),
+        topLeft = Offset(dripX - 7f, dripY - 13f),
+        size = Size(14f, 26f)
     )
 }
 

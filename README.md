@@ -1,9 +1,9 @@
-# Virtual Beer
+# Virtual Root Beer
 
-A full-screen Android (Kotlin + Jetpack Compose) app that renders a backlit glass of beer with rising CO2 bubbles, a creamy foam head, glass condensation droplets, and damped-spring liquid physics driven by the device's gravity sensor.
+A full-screen Android (Kotlin + Jetpack Compose) app that renders a cold glass of root beer with animated carbonation, a creamy foam head, condensation, and gravity-driven sloshing and pouring.
 
 ## Controls
-- **Tilt phone (>42°):** Drink the beer.
+- **Tilt phone (>42°):** Pour the root beer.
 - **Double-tap (or single-tap when empty):** Refill the glass.
 
 ## Automated Builds

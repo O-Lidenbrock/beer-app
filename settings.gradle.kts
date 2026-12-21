@@ -20,5 +20,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "VirtualBeer"
+rootProject.name = "VirtualRootBeer"
 include(":app")
