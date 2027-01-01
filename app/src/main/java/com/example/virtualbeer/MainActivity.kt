@@ -33,10 +33,13 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -45,9 +48,10 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import kotlin.math.PI
 import kotlin.math.abs
-import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.sin
 import kotlin.random.Random
 
@@ -86,23 +90,42 @@ private data class CondensationDrop(
     val stretchY: Float
 )
 
+/**
+ * Ice cream scoop state stored in isotropic glass coordinates normalized to glass height
+ * (x in [0, aspect], y in [0, 1]), so gravity, buoyancy, and wall collisions behave
+ * accurately at any screen aspect ratio and tilt angle.
+ */
 private data class IceCreamScoop(
-    val xFraction: Float,
-    val surfaceOffsetFraction: Float,
-    val yFraction: Float,
-    val velocity: Float,
-    val falling: Boolean,
-    val bubbleLife: Float
+    val x: Float,
+    val y: Float,
+    val vx: Float,
+    val vy: Float,
+    val rotationDeg: Float,
+    val angularVelDeg: Float,
+    val bubbleLife: Float,
+    val hasSplashed: Boolean,
+    val enteredGlass: Boolean
 )
+
+private const val MAX_SCOOPS = 10
+private const val SCOOP_RADIUS_WIDTH_FRACTION = 0.38f
 
 @Composable
 fun BeerGlassScreen() {
     val context = LocalContext.current
 
-    // Raw sensor gravity vector
+    // Smoothed sensor gravity vector (points straight UP in device coords)
     var gravityX by remember { mutableFloatStateOf(0f) }
     var gravityY by remember { mutableFloatStateOf(9.81f) }
     var gravityZ by remember { mutableFloatStateOf(0f) }
+
+    // Lateral linear acceleration impulse for shake/slosh feedback
+    var linearAccelX by remember { mutableFloatStateOf(0f) }
+
+    // Actual rendered canvas size
+    val initMetrics = remember(context) { context.resources.displayMetrics }
+    var canvasWidthPx by remember { mutableFloatStateOf(initMetrics.widthPixels.toFloat().coerceAtLeast(1f)) }
+    var canvasHeightPx by remember { mutableFloatStateOf(initMetrics.heightPixels.toFloat().coerceAtLeast(1f)) }
 
     // Liquid physics state
     var fillLevel by remember { mutableFloatStateOf(0.88f) }
@@ -112,25 +135,41 @@ fun BeerGlassScreen() {
     var liquidPitch by remember { mutableFloatStateOf(0f) }
     var pitchVelocity by remember { mutableFloatStateOf(0f) }
     var wavePhase by remember { mutableFloatStateOf(0f) }
-    var waveAmplitude by remember { mutableFloatStateOf(6f) }
-    var isPouring by remember { mutableStateOf(false) }
-    var pourDirection by remember { mutableFloatStateOf(1f) }
-    var topSurfaceRise by remember { mutableFloatStateOf(0f) }
+    var waveAmplitudePx by remember { mutableFloatStateOf(initMetrics.heightPixels * 0.004f) }
+    var pourState by remember {
+        mutableStateOf(
+            PourState(
+                isPouring = false,
+                intensity = 0f,
+                pourRate = 0f,
+                rimSegment = null,
+                downX = 0f,
+                downY = 1f,
+                isPitchPour = false
+            )
+        )
+    }
+    var surfaceFrame by remember {
+        mutableStateOf(
+            LiquidPhysics.computeSurfaceFrame(
+                width = canvasWidthPx,
+                height = canvasHeightPx,
+                liquidAngleDegrees = 0f,
+                liquidPitchDegrees = 0f,
+                fillLevel = 0.88f
+            )
+        )
+    }
     val scoops = remember { mutableStateListOf<IceCreamScoop>() }
-    val displayMetrics = remember(context) { context.resources.displayMetrics }
-    val screenHeightPx = displayMetrics.heightPixels.toFloat()
-    val screenAspectRatio =
-        minOf(displayMetrics.widthPixels, displayMetrics.heightPixels).toFloat() /
-            maxOf(displayMetrics.widthPixels, displayMetrics.heightPixels).toFloat()
 
-    // Rising carbonation bubbles
+    // Rising carbonation bubbles distributed across the full rotated liquid surface
     val bubbles = remember {
-        List(75) {
+        List(85) {
             Bubble(
                 xFraction = Random.nextFloat(),
                 yFraction = Random.nextFloat(),
-                radius = Random.nextFloat() * 6f + 2f,
-                speed = Random.nextFloat() * 0.22f + 0.08f,
+                radius = Random.nextFloat() * 5.5f + 2f,
+                speed = Random.nextFloat() * 0.24f + 0.09f,
                 wobblePhase = Random.nextFloat() * (2f * PI.toFloat()),
                 alpha = Random.nextFloat() * 0.45f + 0.25f
             )
@@ -150,23 +189,57 @@ fun BeerGlassScreen() {
     }
 
     // Listen to Gravity sensor (falls back to Accelerometer if unavailable)
+    // and optionally Linear Acceleration for lateral slosh impulses.
     DisposableEffect(context) {
         val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
-        val sensor = sensorManager.getDefaultSensor(Sensor.TYPE_GRAVITY)
-            ?: sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+        val gravitySensor = sensorManager.getDefaultSensor(Sensor.TYPE_GRAVITY)
+        val accelSensor = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+        val linearSensor = sensorManager.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)
+        val useAccelFallback = gravitySensor == null
 
         val listener = object : SensorEventListener {
             override fun onSensorChanged(event: SensorEvent) {
-                val alpha = 0.18f
-                gravityX += alpha * (event.values[0] - gravityX)
-                gravityY += alpha * (event.values[1] - gravityY)
-                gravityZ += alpha * (event.values[2] - gravityZ)
+                when (event.sensor.type) {
+                    Sensor.TYPE_GRAVITY -> {
+                        val alpha = 0.20f
+                        gravityX += alpha * (event.values[0] - gravityX)
+                        gravityY += alpha * (event.values[1] - gravityY)
+                        gravityZ += alpha * (event.values[2] - gravityZ)
+                    }
+
+                    Sensor.TYPE_ACCELEROMETER -> if (useAccelFallback) {
+                        val alpha = 0.18f
+                        val prevX = gravityX
+                        gravityX += alpha * (event.values[0] - gravityX)
+                        gravityY += alpha * (event.values[1] - gravityY)
+                        gravityZ += alpha * (event.values[2] - gravityZ)
+                        val highPassX = (event.values[0] - prevX).coerceIn(-12f, 12f)
+                        if (abs(highPassX) > 1.2f) {
+                            linearAccelX = highPassX
+                        }
+                    }
+
+                    Sensor.TYPE_LINEAR_ACCELERATION -> {
+                        val rawX = event.values[0].coerceIn(-14f, 14f)
+                        if (abs(rawX) > 0.7f) {
+                            linearAccelX = rawX
+                        }
+                    }
+                }
             }
 
             override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
         }
 
-        sensor?.let {
+        gravitySensor?.let {
+            sensorManager.registerListener(listener, it, SensorManager.SENSOR_DELAY_GAME)
+        }
+        if (useAccelFallback) {
+            accelSensor?.let {
+                sensorManager.registerListener(listener, it, SensorManager.SENSOR_DELAY_GAME)
+            }
+        }
+        linearSensor?.let {
             sensorManager.registerListener(listener, it, SensorManager.SENSOR_DELAY_GAME)
         }
 
@@ -175,7 +248,7 @@ fun BeerGlassScreen() {
         }
     }
 
-    // Frame-synced physics loop
+    // Frame-synced physics loop with sub-stepping for spring stability
     LaunchedEffect(Unit) {
         var lastTimeNanos = 0L
         while (true) {
@@ -184,115 +257,286 @@ fun BeerGlassScreen() {
                     lastTimeNanos = frameTimeNanos
                     return@withFrameNanos
                 }
-                val dt = ((frameTimeNanos - lastTimeNanos) / 1_000_000_000f).coerceIn(0.001f, 0.05f)
+                val frameDt = ((frameTimeNanos - lastTimeNanos) / 1_000_000_000f)
+                    .coerceIn(0.001f, 0.05f)
                 lastTimeNanos = frameTimeNanos
 
-                val isLyingFlat =
-                    abs(gravityZ) > 9.4f && abs(gravityX) < 2.5f && abs(gravityY) < 2.5f
-                val targetAngle = if (isLyingFlat) {
-                    0f
+                val w = canvasWidthPx.coerceAtLeast(1f)
+                val h = canvasHeightPx.coerceAtLeast(1f)
+                val aspect = w / h
+
+                // Split large frames into smaller physics steps (<= 16 ms)
+                val subSteps = max(1, (frameDt / 0.016f).toInt() + 1).coerceAtMost(4)
+                val dt = frameDt / subSteps
+
+                val isFlatFaceUp = LiquidPhysics.isLyingFlatFaceUp(gravityX, gravityY, gravityZ)
+                val inPlaneG = hypot(gravityX, gravityY)
+                val inPlaneStrength = (inPlaneG / 9.81f).coerceIn(0f, 1f)
+                val targetAngle = if (inPlaneG > 1.2f) {
+                    LiquidPhysics.targetAngleDegrees(gravityX, gravityY)
                 } else {
-                    Math.toDegrees(atan2(gravityX.toDouble(), gravityY.toDouble())).toFloat()
-                }
-
-                // Damped spring physics for realistic sloshing
-                val angleDiff = shortestAngleDelta(liquidAngle, targetAngle)
-                val stiffness = 28f
-                val damping = 4.2f
-                val accel = angleDiff * stiffness - angularVelocity * damping
-                angularVelocity += accel * dt
-                liquidAngle += angularVelocity * dt
-
-                val targetPitch = if (isLyingFlat) {
                     0f
-                } else {
-                    Math.toDegrees(
-                        atan2(abs(gravityZ).toDouble(), abs(gravityY).toDouble())
-                    ).toFloat().coerceIn(0f, 90f)
                 }
-                val pitchAccel = (targetPitch - liquidPitch) * stiffness - pitchVelocity * damping
-                pitchVelocity += pitchAccel * dt
-                liquidPitch = (liquidPitch + pitchVelocity * dt).coerceIn(0f, 90f)
+                val targetPitch = Math.toDegrees(
+                    LiquidPhysics.forwardPitchRadians(gravityX, gravityY, gravityZ).toDouble()
+                ).toFloat().coerceIn(0f, 90f)
 
-                // Ripple wave reacts to slosh speed
-                wavePhase += dt * (4.5f + abs(angularVelocity) * 0.05f)
-                val targetWaveAmp = (12f + abs(angularVelocity) * 0.48f).coerceAtMost(58f)
-                waveAmplitude += (targetWaveAmp - waveAmplitude) * (dt * 6f)
+                var waveImpulse = 0f
 
-                val pitchTilt = liquidPitch
-                val pitchRise = sin(Math.toRadians(pitchTilt.toDouble()).toFloat())
-                topSurfaceRise = pitchRise
-                val surfaceDepth = 1f - fillLevel
-                val rotationReach =
-                    abs(sin(Math.toRadians(liquidAngle.toDouble()).toFloat())) *
-                        screenAspectRatio * 0.5f
-                val visibleWaveAmplitude =
-                    waveAmplitude * (fillLevel / 0.15f).coerceIn(0f, 1f)
-                val waveReach = (visibleWaveAmplitude / screenHeightPx).coerceIn(0f, 0.07f)
-                val rimPenetration = pitchRise + rotationReach + waveReach - surfaceDepth
-                val rimContact = (rimPenetration / 0.04f).coerceIn(0f, 1f)
-                isPouring = !isLyingFlat && rimPenetration > 0f && fillLevel > 0f
-                if (isPouring) {
-                    pourDirection = when {
-                        abs(gravityX) > abs(gravityZ) -> if (gravityX >= 0f) 1f else -1f
-                        else -> if (gravityZ >= 0f) 1f else -1f
+                repeat(subSteps) {
+                    // 1. Damped rotational slosh spring scaled smoothly by in-plane gravity
+                    val angleDiff = LiquidPhysics.shortestAngleDelta(liquidAngle, targetAngle)
+                    val effectiveStiffness = if (inPlaneG > 1.2f) {
+                        30f * (0.20f + 0.80f * inPlaneStrength)
+                    } else {
+                        // Gentle leveling with no harsh snapping when resting flat
+                        2.5f
                     }
-                }
-                wavePhase += dt * if (isPouring) 7f else 0f
-                if (isRefilling) {
-                    fillLevel = (fillLevel + 0.45f * dt).coerceAtMost(0.90f)
-                    waveAmplitude = 22f
-                    if (fillLevel >= 0.90f) isRefilling = false
-                } else if (isPouring) {
-                    val tiltDrive = (
-                        0.25f + maxOf(
-                            abs(sin(Math.toRadians(pitchTilt.toDouble()).toFloat())),
-                            abs(sin(Math.toRadians(liquidAngle.toDouble()).toFloat()))
-                        ) * 0.75f
-                    ).coerceIn(0.25f, 1f)
-                    val pourRate = (0.025f + rimContact * 0.24f) * tiltDrive
-                    fillLevel = (fillLevel - pourRate * dt).coerceAtLeast(0f)
-                }
+                    val damping = if (inPlaneG > 1.2f) 4.4f else 6.0f
+                    val sloshTorque = (linearAccelX * 36f).coerceIn(-480f, 480f)
+                    val accel = angleDiff * effectiveStiffness - angularVelocity * damping + sloshTorque
+                    angularVelocity += accel * dt
+                    // Guard against runaway velocity on extreme shakes
+                    angularVelocity = angularVelocity.coerceIn(-720f, 720f)
+                    liquidAngle += angularVelocity * dt
+                    // Normalize angle to [-180, 180]
+                    liquidAngle = ((liquidAngle + 180f) % 360f + 360f) % 360f - 180f
 
-                val scoopRadiusFraction = screenAspectRatio * 0.38f
-                for (index in scoops.indices) {
-                    val scoop = scoops[index]
-                    val scoopSurfaceY = (
-                        1f - fillLevel - topSurfaceRise - scoopRadiusFraction * 0.30f +
-                            scoop.surfaceOffsetFraction
-                    ).coerceAtLeast(0.06f)
-                    var y = scoop.yFraction
-                    var velocity = scoop.velocity
-                    var falling = scoop.falling
-                    var bubbleLife = (scoop.bubbleLife - dt * 1.5f).coerceAtLeast(0f)
-                    if (falling) {
-                        velocity += 2.8f * dt
-                        y += velocity * dt
-                        if (y >= scoopSurfaceY) {
-                            y = scoopSurfaceY
-                            velocity *= -0.22f
-                            bubbleLife = 1f
-                            if (abs(velocity) < 0.08f) {
-                                velocity = 0f
-                                falling = false
+                    // Decay linear shake impulse
+                    linearAccelX *= (1f - (dt * 12f).coerceIn(0f, 1f))
+
+                    // 2. Smooth forward-pitch spring (only activates when tilting top toward mouth)
+                    val pitchAccel = (targetPitch - liquidPitch) * 24f - pitchVelocity * 7.2f
+                    pitchVelocity += pitchAccel * dt
+                    liquidPitch = (liquidPitch + pitchVelocity * dt).coerceIn(0f, 90f)
+
+                    // 3. Exact volume-conserving surface frame
+                    val frame = LiquidPhysics.computeSurfaceFrame(
+                        width = w,
+                        height = h,
+                        liquidAngleDegrees = liquidAngle,
+                        liquidPitchDegrees = liquidPitch,
+                        fillLevel = fillLevel
+                    )
+                    surfaceFrame = frame
+
+                    // 4. Exact hydrostatic rim-overflow pour detection & rate
+                    val pour = LiquidPhysics.computePourState(
+                        width = w,
+                        height = h,
+                        surfaceFrame = frame,
+                        fillLevel = fillLevel,
+                        liquidPitchDegrees = liquidPitch,
+                        waveAmplitudePx = waveAmplitudePx,
+                        isLyingFlatFaceUp = isFlatFaceUp
+                    )
+                    pourState = pour
+
+                    // 5. Resolution-independent slosh wave dynamics
+                    val restWavePx = h * 0.0032f
+                    val sloshBoostPx = abs(angularVelocity) * (h * 0.00024f) +
+                        abs(sloshTorque) * (h * 0.00004f) +
+                        pour.intensity * (h * 0.007f)
+                    val targetWavePx = (restWavePx + sloshBoostPx + waveImpulse)
+                        .coerceAtMost(h * 0.036f)
+                    waveAmplitudePx += (targetWavePx - waveAmplitudePx) * (dt * 7.5f).coerceIn(0f, 1f)
+                    waveImpulse *= (1f - (dt * 6f).coerceIn(0f, 1f))
+
+                    val phaseSpeed = 3.8f + abs(angularVelocity) * 0.035f +
+                        if (pour.isPouring) 4.5f * pour.intensity else 0f
+                    wavePhase += dt * phaseSpeed
+
+                    // 6. Refill or drain liquid
+                    if (isRefilling) {
+                        fillLevel = (fillLevel + 0.48f * dt).coerceAtMost(0.90f)
+                        waveImpulse = max(waveImpulse, h * 0.010f)
+                        if (fillLevel >= 0.90f) {
+                            fillLevel = 0.90f
+                            isRefilling = false
+                        }
+                    } else if (pour.isPouring) {
+                        fillLevel = (fillLevel - pour.pourRate * dt).coerceAtLeast(0f)
+                    }
+
+                    // 7. Ice cream scoop rigid-body + buoyancy + wave-bobbing physics
+                    val scoopRadius = SCOOP_RADIUS_WIDTH_FRACTION * aspect
+                    val downX = frame.downX
+                    val downY = frame.downY
+                    val tanX = downY
+                    val tanY = -downX
+                    val surfaceThresholdNorm = frame.threshold / h
+                    val hasLiquid = frame.displayedFill > 0.01f
+                    val gravityAccel = 2.65f
+
+                    for (i in scoops.indices) {
+                        val scoop = scoops[i]
+                        var x = scoop.x
+                        var y = scoop.y
+                        var vx = scoop.vx
+                        var vy = scoop.vy
+                        var rot = scoop.rotationDeg
+                        var angVel = scoop.angularVelDeg
+                        var bubbleLife = (scoop.bubbleLife - dt * 1.4f).coerceAtLeast(0f)
+                        var hasSplashed = scoop.hasSplashed
+                        val enteredGlass = scoop.enteredGlass || y >= scoopRadius * 0.15f
+
+                        // Gravity along world down
+                        vx += downX * gravityAccel * dt
+                        vy += downY * gravityAccel * dt
+
+                        if (hasLiquid) {
+                            // Local wave offset beneath the scoop along the surface tangent
+                            val rxPx = x * h - frame.pivotX
+                            val ryPx = y * h - frame.pivotY
+                            val localXPx = rxPx * tanX + ryPx * tanY
+                            val waveYNorm = LiquidPhysics.waveOffset(
+                                localXPx,
+                                wavePhase,
+                                waveAmplitudePx * (frame.displayedFill / 0.15f).coerceIn(0f, 1f),
+                                w
+                            ) / h
+
+                            // Signed distance below the instantaneous wavy surface (+ = submerged)
+                            val projNorm = x * downX + y * downY
+                            val depth = projNorm - (surfaceThresholdNorm + waveYNorm)
+
+                            if (depth > -scoopRadius * 0.92f) {
+                                // Scoop sits on/in the liquid
+                                val speedDown = vx * downX + vy * downY
+                                if (!hasSplashed && speedDown > 0.16f) {
+                                    bubbleLife = 1f
+                                    hasSplashed = true
+                                    waveImpulse = max(
+                                        waveImpulse,
+                                        (speedDown * 0.014f * h).coerceAtMost(h * 0.024f)
+                                    )
+                                }
+
+                                // Buoyancy spring pulls center to floatDepth (~62% above surface)
+                                val targetFloatDepth = -scoopRadius * 0.28f
+                                val depthError = depth - targetFloatDepth
+                                val buoyAccel = (depthError * 34f).coerceIn(-6f, 22f)
+                                vx -= downX * buoyAccel * dt
+                                vy -= downY * buoyAccel * dt
+
+                                // Separate drag along surface normal (damps bobbing) and tangent (gentle slide)
+                                val vNorm = vx * downX + vy * downY
+                                val vTan = vx * tanX + vy * tanY
+                                val dampedNorm = vNorm * (1f - (dt * 6.5f).coerceIn(0f, 1f))
+                                val dampedTan = vTan * (1f - (dt * 2.4f).coerceIn(0f, 1f))
+                                vx = downX * dampedNorm + tanX * dampedTan
+                                vy = downY * dampedNorm + tanY * dampedTan
+
+                                // Soft rotational alignment with tilted surface + slosh wobble
+                                val rotTarget = liquidAngle + (vTan * 18f).coerceIn(-20f, 20f)
+                                val rotDiff = LiquidPhysics.shortestAngleDelta(rot, rotTarget)
+                                angVel += (rotDiff * 14f - angVel * 4.5f) * dt
+                                rot += angVel * dt
+                            } else {
+                                // Falling through air
+                                val airDrag = (1f - (dt * 0.4f).coerceIn(0f, 1f))
+                                vx *= airDrag
+                                vy *= airDrag
+                                rot += angVel * dt
+                                angVel *= (1f - (dt * 0.8f).coerceIn(0f, 1f))
+                            }
+                        } else {
+                            // Empty glass: settle scoops to the bottom wall and reset splash state
+                            hasSplashed = false
+                            val airDrag = (1f - (dt * 0.8f).coerceIn(0f, 1f))
+                            vx *= airDrag
+                            vy *= airDrag
+                            rot += angVel * dt
+                            angVel *= (1f - (dt * 3f).coerceIn(0f, 1f))
+                        }
+
+                        x += vx * dt
+                        y += vy * dt
+
+                        // Soft wall containment inside the glass
+                        val wallX = scoopRadius * 0.68f
+                        val minX = min(wallX, aspect * 0.5f)
+                        val maxX = max(aspect - wallX, aspect * 0.5f)
+                        if (x < minX) {
+                            x = minX
+                            if (vx < 0f) vx *= -0.18f
+                        } else if (x > maxX) {
+                            x = maxX
+                            if (vx > 0f) vx *= -0.18f
+                        }
+
+                        val maxY = (1f - scoopRadius * 0.56f).coerceAtLeast(0.1f)
+                        if (y > maxY) {
+                            y = maxY
+                            if (vy > 0f) vy *= -0.16f
+                            vx *= (1f - (dt * 6f).coerceIn(0f, 1f))
+                        }
+
+                        // Keep scoops visible inside the glass after entering (even when pouring upside down)
+                        val minY = if (enteredGlass) (scoopRadius * 0.42f).coerceAtMost(0.45f) else -0.35f
+                        if (y < minY) {
+                            y = minY
+                            if (vy < 0f) vy *= -0.16f
+                            vx *= (1f - (dt * 4f).coerceIn(0f, 1f))
+                        }
+
+                        scoops[i] = scoop.copy(
+                            x = x,
+                            y = y,
+                            vx = vx,
+                            vy = vy,
+                            rotationDeg = rot,
+                            angularVelDeg = angVel,
+                            bubbleLife = bubbleLife,
+                            hasSplashed = hasSplashed,
+                            enteredGlass = enteredGlass
+                        )
+                    }
+
+                    // Gentle scoop-to-scoop separation so multiple scoops spread nicely
+                    if (scoops.size > 1) {
+                        val minSep = scoopRadius * 0.72f
+                        for (i in 0 until scoops.size) {
+                            for (j in i + 1 until scoops.size) {
+                                val a = scoops[i]
+                                val b = scoops[j]
+                                var dx = b.x - a.x
+                                var dy = b.y - a.y
+                                val dist = hypot(dx, dy)
+                                if (dist < minSep) {
+                                    if (dist < 1e-4f) {
+                                        dx = 1f
+                                        dy = 0f
+                                    } else {
+                                        dx /= dist
+                                        dy /= dist
+                                    }
+                                    val push = (minSep - dist) * 0.35f * (dt * 20f).coerceIn(0f, 1f)
+                                    val newAx = (a.x - dx * push).coerceIn(
+                                        min(scoopRadius * 0.68f, aspect * 0.5f),
+                                        max(aspect - scoopRadius * 0.68f, aspect * 0.5f)
+                                    )
+                                    val newBx = (b.x + dx * push).coerceIn(
+                                        min(scoopRadius * 0.68f, aspect * 0.5f),
+                                        max(aspect - scoopRadius * 0.68f, aspect * 0.5f)
+                                    )
+                                    scoops[i] = a.copy(
+                                        x = newAx,
+                                        y = (a.y - dy * push).coerceAtMost((1f - scoopRadius * 0.56f).coerceAtLeast(0.1f))
+                                    )
+                                    scoops[j] = b.copy(
+                                        x = newBx,
+                                        y = (b.y + dy * push).coerceAtMost((1f - scoopRadius * 0.56f).coerceAtLeast(0.1f))
+                                    )
+                                }
                             }
                         }
-                    } else {
-                        val follow = (dt * 3.5f).coerceIn(0f, 1f)
-                        y += (scoopSurfaceY - y) * follow
                     }
-                    val updated = scoop.copy(
-                        yFraction = y,
-                        velocity = velocity,
-                        falling = falling,
-                        bubbleLife = bubbleLife
-                    )
-                    if (updated != scoop) scoops[index] = updated
                 }
 
-                // Update rising carbonation bubbles
+                // Update rising carbonation bubbles (always rising against gravity)
                 for (b in bubbles) {
-                    b.yFraction -= b.speed * dt
+                    b.yFraction -= b.speed * frameDt
                     if (b.yFraction < 0f) {
                         b.yFraction = 1f
                         b.xFraction = Random.nextFloat()
@@ -306,6 +550,12 @@ fun BeerGlassScreen() {
         modifier = Modifier
             .fillMaxSize()
             .background(Color(0xFF140D07))
+            .onSizeChanged { size ->
+                if (size.width > 0 && size.height > 0) {
+                    canvasWidthPx = size.width.toFloat()
+                    canvasHeightPx = size.height.toFloat()
+                }
+            }
             .pointerInput(Unit) {
                 detectTapGestures(
                     onDoubleTap = { isRefilling = true },
@@ -314,14 +564,23 @@ fun BeerGlassScreen() {
                             isRefilling = true
                         } else {
                             isRefilling = false
-                            val angle = scoops.size * 2.399963f
+                            val aspect = canvasWidthPx / canvasHeightPx.coerceAtLeast(1f)
+                            val spreadAngle = scoops.size * 2.399963f
+                            val spawnX = (aspect * 0.5f + cos(spreadAngle) * aspect * 0.14f)
+                                .coerceIn(aspect * 0.25f, aspect * 0.75f)
+                            if (scoops.size >= MAX_SCOOPS) {
+                                scoops.removeAt(0)
+                            }
                             scoops += IceCreamScoop(
-                                xFraction = 0.5f + cos(angle) * 0.11f,
-                                surfaceOffsetFraction = sin(angle) * 0.02f,
-                                yFraction = -0.2f,
-                                velocity = 0f,
-                                falling = true,
-                                bubbleLife = 0f
+                                x = spawnX,
+                                y = -0.22f,
+                                vx = 0f,
+                                vy = 0.25f,
+                                rotationDeg = (Random.nextFloat() - 0.5f) * 18f,
+                                angularVelDeg = (Random.nextFloat() - 0.5f) * 20f,
+                                bubbleLife = 0f,
+                                hasSplashed = false,
+                                enteredGlass = false
                             )
                         }
                     }
@@ -332,8 +591,9 @@ fun BeerGlassScreen() {
             val w = size.width
             val h = size.height
             val diagonal = hypot(w, h)
+            val frame = surfaceFrame
 
-            // Empty glass background
+            // 1. Empty glass background
             drawRect(
                 brush = Brush.verticalGradient(
                     colors = listOf(
@@ -344,28 +604,29 @@ fun BeerGlassScreen() {
                 )
             )
 
-            if (fillLevel > 0f) {
-                val surfaceY = h * (1f - fillLevel - topSurfaceRise)
+            // 2. Root beer liquid + CO2 bubbles + creamy foam head in exact surface frame
+            if (frame.displayedFill > 0.001f) {
                 val visibleWaveAmplitude =
-                    waveAmplitude * (fillLevel / 0.15f).coerceIn(0f, 1f)
-                val pivot = Offset(w / 2f, surfaceY)
+                    waveAmplitudePx * (frame.displayedFill / 0.15f).coerceIn(0f, 1f)
+                val pad = 48f
+                val left = frame.localMinX - pad
+                val right = frame.localMaxX + pad
+                val bottom = frame.localMaxY + diagonal * 0.25f
 
                 withTransform({
-                    rotate(degrees = liquidAngle, pivot = pivot)
+                    translate(left = frame.pivotX, top = frame.pivotY)
+                    rotate(degrees = liquidAngle, pivot = Offset.Zero)
                 }) {
-                    val left = -diagonal
-                    val right = w + diagonal
-                    val bottom = h + diagonal
                     val liquidPath = buildWavyLiquidPath(
                         left = left,
                         right = right,
-                        surfaceY = surfaceY,
                         bottom = bottom,
                         wavePhase = wavePhase,
-                        waveAmplitude = visibleWaveAmplitude
+                        waveAmplitude = visibleWaveAmplitude,
+                        widthPx = w
                     )
 
-                    // 1. Rich root beer body
+                    val bodyDepth = max(h * 0.35f, frame.localMaxY)
                     clipPath(liquidPath) {
                         drawRect(
                             brush = Brush.verticalGradient(
@@ -375,14 +636,15 @@ fun BeerGlassScreen() {
                                     Color(0xFF421806),
                                     Color(0xFF210B04)
                                 ),
-                                startY = surfaceY,
-                                endY = surfaceY + h
+                                startY = -visibleWaveAmplitude,
+                                endY = bodyDepth
                             ),
-                            topLeft = Offset(left, surfaceY - 50f),
-                            size = Size(right - left, bottom - surfaceY + 50f)
+                            topLeft = Offset(left, -visibleWaveAmplitude - 60f),
+                            size = Size(right - left, bottom + visibleWaveAmplitude + 60f)
                         )
 
                         // Warm backlit center glow
+                        val glowCenterX = (frame.localMinX + frame.localMaxX) * 0.5f
                         drawRect(
                             brush = Brush.radialGradient(
                                 colors = listOf(
@@ -390,17 +652,20 @@ fun BeerGlassScreen() {
                                     Color(0x22844A22),
                                     Color.Transparent
                                 ),
-                                center = Offset(w * 0.5f, surfaceY + h * 0.4f),
-                                radius = w * 0.85f
+                                center = Offset(glowCenterX, bodyDepth * 0.42f),
+                                radius = max(w, bodyDepth) * 0.72f
                             ),
-                            topLeft = Offset(left, surfaceY),
-                            size = Size(right - left, bottom - surfaceY)
+                            topLeft = Offset(left, -visibleWaveAmplitude - 20f),
+                            size = Size(right - left, bottom + visibleWaveAmplitude + 20f)
                         )
 
-                        // 2. Rising CO2 carbonation bubbles
+                        // Rising CO2 carbonation bubbles distributed across the full glass width in surface frame
+                        val spanX = (frame.localMaxX - frame.localMinX).coerceAtLeast(1f)
+                        val spanY = frame.localMaxY.coerceAtLeast(1f)
                         for (b in bubbles) {
-                            val bx = (b.xFraction * w) + sin(wavePhase + b.wobblePhase) * 8f
-                            val by = surfaceY + b.yFraction * h
+                            val bx = frame.localMinX + b.xFraction * spanX +
+                                sin(wavePhase + b.wobblePhase) * 7f
+                            val by = b.yFraction * spanY
                             drawCircle(
                                 color = Color(0xFFFFF3C4).copy(alpha = b.alpha),
                                 radius = b.radius,
@@ -414,49 +679,56 @@ fun BeerGlassScreen() {
                         }
                     }
 
-                    // 3. Creamy layered foam head
-                    if (fillLevel > 0.025f) {
-                        val foamThickness = (h * 0.09f * fillLevel).coerceAtLeast(4f)
+                    // Creamy layered foam head riding the exact liquid wave
+                    if (frame.displayedFill > 0.02f) {
+                        val foamThickness =
+                            (h * 0.088f * (0.35f + 0.65f * frame.displayedFill)).coerceAtLeast(4f)
                         drawFoamHead(
                             left = left,
                             right = right,
-                            surfaceY = surfaceY,
                             foamThickness = foamThickness,
                             wavePhase = wavePhase,
-                            waveAmplitude = visibleWaveAmplitude
+                            waveAmplitude = visibleWaveAmplitude,
+                            widthPx = w
                         )
                     }
                 }
             }
 
-            if (isPouring) {
+            // 3. Oversized vanilla scoops floating INSIDE the glass
+            val scoopRadiusPx = w * SCOOP_RADIUS_WIDTH_FRACTION
+            for (scoop in scoops) {
+                val center = Offset(scoop.x * h, scoop.y * h)
+                drawVanillaScoop(center, scoopRadiusPx, scoop.rotationDeg)
+                if (scoop.bubbleLife > 0f) {
+                    drawIceCreamBubbles(
+                        scoopCenter = center,
+                        scoopRadius = scoopRadiusPx,
+                        width = w,
+                        height = h,
+                        downX = frame.downX,
+                        downY = frame.downY,
+                        life = scoop.bubbleLife
+                    )
+                }
+            }
+
+            // 4. Gravity-aligned pour stream & spillover ribbon at the exact wet rim
+            val pour = pourState
+            if (pour.isPouring && pour.rimSegment != null) {
                 drawPourStream(
                     width = w,
                     height = h,
-                    surfaceY = h * (1f - fillLevel - topSurfaceRise),
-                    direction = pourDirection,
+                    pour = pour,
                     pourPhase = wavePhase
                 )
             }
 
-            // 4. Cylindrical glass specular lighting
+            // 5. Cylindrical glass specular lighting (on glass surface)
             drawGlassLighting(w, h)
 
-            // 5. Cold condensation droplets
+            // 6. Cold condensation droplets (on outside of glass)
             drawCondensation(w, h, droplets)
-
-            for (scoop in scoops) {
-                drawVanillaScoop(w, h, scoop.xFraction, scoop.yFraction)
-                if (scoop.bubbleLife > 0f) {
-                    drawIceCreamBubbles(
-                        w,
-                        h,
-                        scoop.xFraction,
-                        scoop.yFraction,
-                        scoop.bubbleLife
-                    )
-                }
-            }
         }
 
         if (fillLevel <= 0.02f) {
@@ -475,64 +747,82 @@ fun BeerGlassScreen() {
 private fun buildWavyLiquidPath(
     left: Float,
     right: Float,
-    surfaceY: Float,
     bottom: Float,
     wavePhase: Float,
-    waveAmplitude: Float
+    waveAmplitude: Float,
+    widthPx: Float
 ): Path {
     return Path().apply {
-        val step = 24f
+        val step = 22f
         moveTo(left, bottom)
-        lineTo(left, liquidSurfaceY(left, surfaceY, wavePhase, waveAmplitude))
         var previousX = left
-        var previousY = liquidSurfaceY(left, surfaceY, wavePhase, waveAmplitude)
+        var previousY = LiquidPhysics.waveOffset(left, wavePhase, waveAmplitude, widthPx)
+        lineTo(previousX, previousY)
+
         var x = left + step
         while (x < right) {
-            val y = liquidSurfaceY(x, surfaceY, wavePhase, waveAmplitude)
-            val midX = (previousX + x) / 2f
-            val midY = (previousY + y) / 2f
+            val y = LiquidPhysics.waveOffset(x, wavePhase, waveAmplitude, widthPx)
+            val midX = (previousX + x) * 0.5f
+            val midY = (previousY + y) * 0.5f
             quadraticTo(previousX, previousY, midX, midY)
             previousX = x
             previousY = y
             x += step
         }
-        val rightY = liquidSurfaceY(right, surfaceY, wavePhase, waveAmplitude)
-        quadraticTo(previousX, previousY, (previousX + right) / 2f, (previousY + rightY) / 2f)
-        lineTo(right, rightY)
+        val rightY = LiquidPhysics.waveOffset(right, wavePhase, waveAmplitude, widthPx)
+        quadraticTo(previousX, previousY, right, rightY)
         lineTo(right, bottom)
         close()
     }
 }
 
-private fun liquidSurfaceY(x: Float, surfaceY: Float, phase: Float, amplitude: Float): Float =
-    surfaceY +
-        sin(x * 0.0045f + phase) * amplitude * 0.58f +
-        sin(x * 0.013f - phase * 1.25f) * amplitude * 0.30f +
-        cos(x * 0.027f + phase * 0.7f) * amplitude * 0.12f
-
 private fun DrawScope.drawFoamHead(
     left: Float,
     right: Float,
-    surfaceY: Float,
     foamThickness: Float,
     wavePhase: Float,
-    waveAmplitude: Float
+    waveAmplitude: Float,
+    widthPx: Float
 ) {
+    val step = 22f
+    val xs = ArrayList<Float>(((right - left) / step).toInt() + 2)
+    var x = left
+    while (x < right) {
+        xs.add(x)
+        x += step
+    }
+    xs.add(right)
+
     val foamPath = Path().apply {
-        val step = 24f
-        moveTo(left, surfaceY - foamThickness)
-        var x = left
-        while (x <= right) {
-            val topWave = surfaceY - foamThickness +
-                sin(x * 0.010f + wavePhase * 0.8f) * (waveAmplitude * 0.55f)
-            lineTo(x, topWave)
-            x += step
+        // Top crest of foam rides the liquid surface wave with a softer secondary ripple
+        val firstTopY = -foamThickness +
+            LiquidPhysics.waveOffset(xs[0], wavePhase + 0.15f, waveAmplitude * 0.85f, widthPx)
+        moveTo(xs[0], firstTopY)
+        var prevX = xs[0]
+        var prevY = firstTopY
+        for (i in 1 until xs.size) {
+            val cx = xs[i]
+            val cy = -foamThickness +
+                LiquidPhysics.waveOffset(cx, wavePhase + 0.15f, waveAmplitude * 0.85f, widthPx)
+            quadraticTo(prevX, prevY, (prevX + cx) * 0.5f, (prevY + cy) * 0.5f)
+            prevX = cx
+            prevY = cy
         }
-        while (x >= left) {
-            val bottomWave = liquidSurfaceY(x, surfaceY, wavePhase, waveAmplitude)
-            lineTo(x, bottomWave + 14f)
-            x -= step
+        lineTo(prevX, prevY)
+
+        // Bottom edge hugs the exact liquid surface with slight overlap to prevent seams
+        val lastBotY = LiquidPhysics.waveOffset(xs.last(), wavePhase, waveAmplitude, widthPx) + 12f
+        lineTo(xs.last(), lastBotY)
+        prevX = xs.last()
+        prevY = lastBotY
+        for (i in xs.size - 2 downTo 0) {
+            val cx = xs[i]
+            val cy = LiquidPhysics.waveOffset(cx, wavePhase, waveAmplitude, widthPx) + 12f
+            quadraticTo(prevX, prevY, (prevX + cx) * 0.5f, (prevY + cy) * 0.5f)
+            prevX = cx
+            prevY = cy
         }
+        lineTo(prevX, prevY)
         close()
     }
 
@@ -545,139 +835,202 @@ private fun DrawScope.drawFoamHead(
                 Color(0xFFE6C891),
                 Color(0x88D99B26)
             ),
-            startY = surfaceY - foamThickness,
-            endY = surfaceY + 20f
+            startY = -foamThickness - waveAmplitude,
+            endY = 20f + waveAmplitude
         )
     )
 }
 
+/**
+ * Draws the foaming spillover lip and gravity-directed pouring stream anchored directly
+ * to the wet top-rim segment [PourState.rimSegment].
+ */
 private fun DrawScope.drawPourStream(
     width: Float,
     height: Float,
-    surfaceY: Float,
-    direction: Float,
+    pour: PourState,
     pourPhase: Float
 ) {
-    val startX = if (direction > 0f) width * 0.82f else width * 0.18f
-    val endX = startX + direction * width * 0.24f
-    val startY = surfaceY + sin(pourPhase * 1.2f) * 10f
+    val seg = pour.rimSegment ?: return
+    val intensity = pour.intensity
+    val downX = pour.downX
+    val downY = pour.downY
+
+    // Foamy spillover crest hugging the submerged segment of the top rim (y = 0)
+    val rimPulse = sin(pourPhase * 2.1f) * 6f
+    val lipHeight = (16f + intensity * 24f + rimPulse).coerceAtLeast(8f)
+    val rimBrush = Brush.verticalGradient(
+        colors = listOf(
+            Color(0xFFFFF8E6).copy(alpha = 0.78f + intensity * 0.2f),
+            Color(0xFFE8B468).copy(alpha = 0.55f),
+            Color.Transparent
+        ),
+        startY = 0f,
+        endY = lipHeight
+    )
+    drawRect(
+        brush = rimBrush,
+        topLeft = Offset(seg.startX, 0f),
+        size = Size(seg.width.coerceAtLeast(18f), lipHeight)
+    )
+
+    // Anchor stream inside the wet rim segment (biased toward the lowest corner when rolling)
+    val strokeWidth = (width * (0.016f + intensity * 0.022f)).coerceIn(8f, 36f)
+    val startX = when {
+        pour.isPitchPour -> seg.centerX
+        downX < 0f -> (seg.startX + strokeWidth * 0.65f).coerceAtMost(width * 0.45f)
+        else -> (seg.endX - strokeWidth * 0.65f).coerceAtLeast(width * 0.55f)
+    }
+    val startY = 2f
+
+    // Stream flows downward along world gravity (clamped downward in screen Y so the arc reads clearly)
+    val flowLen = height * (0.14f + intensity * 0.14f)
+    val flowDirX = (downX * 0.42f).coerceIn(-0.42f, 0.42f)
+    val flowDirY = if (downY > 0.2f) downY.coerceIn(0.45f, 1f) else 0.9f
+    val norm = hypot(flowDirX, flowDirY).coerceAtLeast(0.01f)
+    val dirX = flowDirX / norm
+    val dirY = flowDirY / norm
+    val wobble = sin(pourPhase * 1.6f) * (8f + intensity * 10f)
+
+    val endX = startX + dirX * flowLen + wobble
+    val endY = startY + dirY * flowLen
+
     val streamPath = Path().apply {
         moveTo(startX, startY)
         cubicTo(
-            startX + direction * width * 0.08f,
-            startY + height * 0.05f,
-            startX + direction * width * 0.13f + sin(pourPhase) * 10f,
-            startY + height * 0.12f,
+            startX + dirX * flowLen * 0.3f,
+            startY + dirY * flowLen * 0.32f,
+            startX + dirX * flowLen * 0.7f + wobble * 0.6f,
+            startY + dirY * flowLen * 0.68f,
             endX,
-            startY + height * 0.16f
+            endY
         )
     }
+
+    // Outer rich root beer stream
     drawPath(
         path = streamPath,
-        color = Color(0xFF8A3D12),
-        style = androidx.compose.ui.graphics.drawscope.Stroke(
-            width = (width * 0.018f).coerceIn(9f, 22f),
-            cap = androidx.compose.ui.graphics.StrokeCap.Round
-        )
+        color = Color(0xFF7D330C).copy(alpha = 0.92f),
+        style = Stroke(width = strokeWidth, cap = StrokeCap.Round)
     )
+    // Bright amber core
     drawPath(
         path = streamPath,
-        color = Color(0xFFCE7A32),
-        style = androidx.compose.ui.graphics.drawscope.Stroke(
-            width = (width * 0.007f).coerceIn(3f, 8f),
-            cap = androidx.compose.ui.graphics.StrokeCap.Round
-        )
+        color = Color(0xFFD17E34).copy(alpha = 0.9f),
+        style = Stroke(width = strokeWidth * 0.48f, cap = StrokeCap.Round)
+    )
+    // Specular foam highlight
+    drawPath(
+        path = streamPath,
+        color = Color(0xFFFFF3D4).copy(alpha = 0.55f),
+        style = Stroke(width = strokeWidth * 0.18f, cap = StrokeCap.Round)
     )
 
-    val dripX = endX + sin(pourPhase * 1.8f) * 14f
-    val dripY = startY + height * (0.18f + ((pourPhase * 0.14f) % 0.06f))
-    drawOval(
-        color = Color(0xFFC8752F),
-        topLeft = Offset(dripX - 7f, dripY - 13f),
-        size = Size(14f, 26f)
-    )
+    // Animated falling droplets leaving the stream along the flow vector
+    val dropProgress = ((pourPhase * 0.18f) % 1f)
+    val dropCount = 2
+    for (i in 0 until dropCount) {
+        val t = (dropProgress + i * 0.5f) % 1f
+        val dripX = endX + dirX * (t * height * 0.08f) + sin(pourPhase * 1.9f + i * 2.1f) * 8f
+        val dripY = endY + dirY * (t * height * 0.08f)
+        val dripAlpha = (1f - t).coerceIn(0f, 1f) * 0.9f
+        val rx = (strokeWidth * 0.28f * (1f - t * 0.3f)).coerceAtLeast(4f)
+        val ry = rx * 1.75f
+        drawOval(
+            color = Color(0xFFC8752F).copy(alpha = dripAlpha),
+            topLeft = Offset(dripX - rx, dripY - ry),
+            size = Size(rx * 2f, ry * 2f)
+        )
+    }
 }
 
 private fun DrawScope.drawVanillaScoop(
-    width: Float,
-    height: Float,
-    xFraction: Float,
-    yFraction: Float
+    center: Offset,
+    radius: Float,
+    rotationDeg: Float
 ) {
-    val center = Offset(width * xFraction, yFraction * height)
-    val radius = width * 0.38f
-
-    drawOval(
-        color = Color(0x660F0804),
-        topLeft = Offset(center.x - radius * 0.78f, center.y + radius * 0.48f),
-        size = Size(radius * 1.56f, radius * 0.52f)
-    )
-    drawCircle(
-        brush = Brush.radialGradient(
-            colors = listOf(
-                Color(0xFFFFF8E8),
-                Color(0xFFF2E5C8),
-                Color(0xFFD8C39C)
+    withTransform({
+        rotate(degrees = rotationDeg, pivot = center)
+    }) {
+        drawOval(
+            color = Color(0x660F0804),
+            topLeft = Offset(center.x - radius * 0.78f, center.y + radius * 0.48f),
+            size = Size(radius * 1.56f, radius * 0.52f)
+        )
+        drawCircle(
+            brush = Brush.radialGradient(
+                colors = listOf(
+                    Color(0xFFFFF8E8),
+                    Color(0xFFF2E5C8),
+                    Color(0xFFD8C39C)
+                ),
+                center = Offset(center.x - radius * 0.32f, center.y - radius * 0.4f),
+                radius = radius * 1.5f
             ),
-            center = Offset(center.x - radius * 0.32f, center.y - radius * 0.4f),
-            radius = radius * 1.5f
-        ),
-        radius = radius,
-        center = center
-    )
+            radius = radius,
+            center = center
+        )
 
-    drawCircle(
-        color = Color(0xFFFFF8E8),
-        radius = radius * 0.38f,
-        center = Offset(center.x - radius * 0.5f, center.y - radius * 0.28f)
-    )
-    drawCircle(
-        color = Color(0xFFF8EED9),
-        radius = radius * 0.34f,
-        center = Offset(center.x + radius * 0.45f, center.y - radius * 0.3f)
-    )
-    drawOval(
-        color = Color(0xAAFFFFFF),
-        topLeft = Offset(center.x - radius * 0.56f, center.y - radius * 0.58f),
-        size = Size(radius * 0.56f, radius * 0.22f)
-    )
+        drawCircle(
+            color = Color(0xFFFFF8E8),
+            radius = radius * 0.38f,
+            center = Offset(center.x - radius * 0.5f, center.y - radius * 0.28f)
+        )
+        drawCircle(
+            color = Color(0xFFF8EED9),
+            radius = radius * 0.34f,
+            center = Offset(center.x + radius * 0.45f, center.y - radius * 0.3f)
+        )
+        drawOval(
+            color = Color(0xAAFFFFFF),
+            topLeft = Offset(center.x - radius * 0.56f, center.y - radius * 0.58f),
+            size = Size(radius * 0.56f, radius * 0.22f)
+        )
 
-    val swirl = Path().apply {
-        moveTo(center.x - radius * 0.38f, center.y + radius * 0.2f)
-        cubicTo(
-            center.x - radius * 0.12f,
-            center.y - radius * 0.28f,
-            center.x + radius * 0.18f,
-            center.y - radius * 0.25f,
-            center.x + radius * 0.36f,
-            center.y + radius * 0.08f
+        val swirl = Path().apply {
+            moveTo(center.x - radius * 0.38f, center.y + radius * 0.2f)
+            cubicTo(
+                center.x - radius * 0.12f,
+                center.y - radius * 0.28f,
+                center.x + radius * 0.18f,
+                center.y - radius * 0.25f,
+                center.x + radius * 0.36f,
+                center.y + radius * 0.08f
+            )
+        }
+        drawPath(
+            path = swirl,
+            color = Color(0x66C7AD7E),
+            style = Stroke(width = radius * 0.055f, cap = StrokeCap.Round)
         )
     }
-    drawPath(
-        path = swirl,
-        color = Color(0x66C7AD7E),
-        style = androidx.compose.ui.graphics.drawscope.Stroke(
-            width = radius * 0.055f,
-            cap = androidx.compose.ui.graphics.StrokeCap.Round
-        )
-    )
 }
 
 private fun DrawScope.drawIceCreamBubbles(
+    scoopCenter: Offset,
+    scoopRadius: Float,
     width: Float,
     height: Float,
-    xFraction: Float,
-    scoopYFraction: Float,
+    downX: Float,
+    downY: Float,
     life: Float
 ) {
     val elapsed = 1f - life
-    val origin = Offset(width * xFraction, scoopYFraction * height + width * 0.22f)
+    val tanX = downY
+    val tanY = -downX
+    // Origin sits at the scoop's submerged contact point along the gravity axis
+    val origin = Offset(
+        scoopCenter.x + downX * scoopRadius * 0.55f,
+        scoopCenter.y + downY * scoopRadius * 0.55f
+    )
     repeat(18) { index ->
         val angle = (index / 18f) * (2f * PI.toFloat())
-        val spread = elapsed * width * (0.035f + (index % 4) * 0.012f)
+        val spread = elapsed * width * (0.04f + (index % 4) * 0.014f)
+        val u = cos(angle) * spread
+        val v = sin(angle) * spread * 0.38f - height * elapsed * 0.06f
         val center = Offset(
-            origin.x + cos(angle) * spread,
-            origin.y + sin(angle) * spread * 0.42f - height * elapsed * 0.055f
+            origin.x + tanX * u + downX * v,
+            origin.y + tanY * u + downY * v
         )
         val radius = (4f + (index % 3) * 2f + elapsed * 5f) * life
         drawCircle(
@@ -689,7 +1042,7 @@ private fun DrawScope.drawIceCreamBubbles(
             color = Color(0xDDFFF0C8).copy(alpha = life),
             radius = radius,
             center = center,
-            style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.5f)
+            style = Stroke(width = 1.5f)
         )
         drawCircle(
             color = Color.White.copy(alpha = life * 0.8f),
@@ -738,11 +1091,4 @@ private fun DrawScope.drawCondensation(
             center = Offset(cx - drop.radius * 0.28f, cy - drop.radius * 0.35f)
         )
     }
-}
-
-private fun shortestAngleDelta(current: Float, target: Float): Float {
-    var diff = (target - current) % 360f
-    if (diff > 180f) diff -= 360f
-    if (diff < -180f) diff += 360f
-    return diff
 }
